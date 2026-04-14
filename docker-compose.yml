@@ -1,0 +1,150 @@
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: vis_gen_postgres
+    environment:
+      POSTGRES_DB: vis_gen
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - vis_gen_network
+
+  redis:
+    image: redis:7-alpine
+    container_name: vis_gen_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - vis_gen_network
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: vis_gen_api
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=vis_gen
+      - DB_USER=postgres
+      - DB_PASSWORD=postgres
+      - REDIS_URL=redis://redis:6379/0
+      - EXTERNAL_FAL_API_KEY=${EXTERNAL_FAL_API_KEY:-your_fal_api_key_here}
+      - EXTERNAL_FAL_API_URL=${EXTERNAL_FAL_API_URL:-https://api.fal.ai}
+      - EXTERNAL_FAL_TIMEOUT=${EXTERNAL_FAL_TIMEOUT:-30}
+      - EXTERNAL_FAL_MAX_RETRIES=${EXTERNAL_FAL_MAX_RETRIES:-3}
+      - LOGGING_LEVEL=INFO
+      - RATE_LIMIT_RATE_LIMIT=10/minute
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./logs:/app/logs
+      - ./uploads:/app/uploads
+    command: >
+      sh -c "
+        alembic upgrade head &&
+        uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload
+      "
+    networks:
+      - vis_gen_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: vis_gen_worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=vis_gen
+      - DB_USER=postgres
+      - DB_PASSWORD=postgres
+      - REDIS_URL=redis://redis:6379/0
+      - FAL_API_KEY=${FAL_API_KEY:-your_fal_api_key_here}
+      - LOGGING_LEVEL=INFO
+      - APP_MODE=worker
+    volumes:
+      - ./logs:/app/logs
+      - ./uploads:/app/uploads
+    command: python -m src.application.services.generation_worker
+    networks:
+      - vis_gen_network
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: vis_gen_prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=200h'
+      - '--web.enable-lifecycle'
+    networks:
+      - vis_gen_network
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: vis_gen_grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+    networks:
+      - vis_gen_network
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  vis_gen_network:
+    driver: bridge
